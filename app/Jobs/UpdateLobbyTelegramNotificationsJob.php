@@ -4,7 +4,9 @@ namespace App\Jobs;
 
 use App\Models\Lobby;
 use App\Models\LobbyNotification;
+use App\Services\Telegram\UserTelegramService;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
@@ -14,7 +16,16 @@ use Illuminate\Support\Facades\Log;
 use Telegram\Bot\Api;
 use Throwable;
 
-class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
+/**
+ * Обновляет уже отправленные сообщения о лобби:
+ *  - private / group      — через Telegram\Bot\Api;
+ *  - mtproto_group        — через UserTelegramService (тоже Bot API, свой токен).
+ *  Во всех чатах одинаковый текст и inline-кнопки.
+ *
+ * Запуск: UpdateLobbyTelegramNotificationsJob::dispatch($lobby->id)
+ *             ->delay(now()->addSeconds(2));
+ */
+class UpdateLobbyTelegramNotificationsJob implements ShouldQueue, ShouldBeUniqueUntilProcessing
 {
     use Dispatchable;
     use InteractsWithQueue;
@@ -23,6 +34,18 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
 
     public int $tries = 3;
     public int $timeout = 120;
+
+    /**
+     * Пока в очереди уже есть такая же джоба, новые не добавляются.
+     * Блокировка снимается в момент начала выполнения, поэтому изменения,
+     * пришедшие во время обработки, поставят в очередь следующее обновление.
+     */
+    public int $uniqueFor = 10;
+
+    public function uniqueId(): string
+    {
+        return 'update-lobby-telegram-unique-' . $this->lobbyId;
+    }
 
     public function backoff(): array
     {
@@ -38,15 +61,16 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
     public function middleware(): array
     {
         return [
+            // Два обновления одного лобби никогда не выполняются параллельно.
             (new WithoutOverlapping("update-lobby-telegram-{$this->lobbyId}"))
                 ->releaseAfter(10)
                 ->expireAfter(180),
         ];
     }
 
-    public function handle(Api $telegram): void
+    public function handle(Api $telegram, UserTelegramService $userTelegram): void
     {
-        // Получаем актуальные данные.
+        // Берём актуальные данные из базы.
         $lobby = Lobby::with(['clan', 'creator'])
             ->find($this->lobbyId);
 
@@ -92,9 +116,8 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
             $clanLabel = ' 🛡 ' . $escape($lobby->clan->name);
         }
 
-        // Карта и режим.
+        // Карта.
         $mapName = $escape($lobby->map_name ?: 'Неизвестно');
-        $gameMode = $escape($lobby->game_mode ?: 'Неизвестно');
 
         // Статус.
         $status = strtolower(trim($lobby->status ?? 'waiting'));
@@ -110,7 +133,7 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
         $statusLabel = $statusMap[$status]
             ?? '⚪ НЕИЗВЕСТНЫЙ СТАТУС';
 
-        // Получаем состав игроков.
+        // Состав игроков (может прийти строкой JSON или массивом).
         $roster = $lobby->roster ?? [];
 
         if (is_string($roster)) {
@@ -152,9 +175,9 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
 
         // Ссылка на игру.
         $gameLink = 'https://play.suspects.io/?code='
-            . urlencode($roomCode);
+            . rawurlencode($roomCode);
 
-        // Сообщение.
+        // Основной текст сообщения (для Bot API).
         $text =
             "🎮 <b>ИГРОВОЕ ЛОББИ #{$lobby->id}</b>{$clanLabel}\n"
             . "━━━━━━━━━━━━━━━━━━\n\n"
@@ -176,10 +199,12 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
             . "━━━━━━━━━━━━━━━━━━\n"
             . "🗺 <b>КАРТА:</b> {$mapName}\n";
 
-        // Кнопки.
+        $canJoin = in_array($status, ['waiting', 'countdown'], true);
+
+        // Кнопки (одинаковые для всех типов чатов).
         $keyboardRows = [];
 
-        if (in_array($status, ['waiting', 'countdown'], true)) {
+        if ($canJoin) {
             $keyboardRows[] = [
                 [
                     'text' => '🎮 Войти в лобби',
@@ -201,15 +226,19 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
             'inline_keyboard' => $keyboardRows,
         ];
 
-        // Получаем сообщения для редактирования.
+        // Сообщения для редактирования. MTProto-группы идут в конце,
+        // чтобы медленные правки юзер-аккаунта не задерживали бота.
         $notifications = LobbyNotification::query()
             ->where('lobby_id', $lobby->id)
-            ->whereIn('chat_type', ['private', 'group'])
-            ->get();
+            ->whereIn('chat_type', ['private', 'group', 'mtproto_group'])
+            ->get()
+            ->sortBy(fn ($n) => $n->chat_type === 'mtproto_group' ? 1 : 0)
+            ->values();
 
         $updated = 0;
         $failed = 0;
         $skipped = 0;
+        $floodWait = false;
 
         foreach ($notifications as $notification) {
             if (
@@ -220,25 +249,45 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
                 continue;
             }
 
+            $isMtproto = $notification->chat_type === 'mtproto_group';
+
             try {
-                $telegram->editMessageText([
-                    'chat_id' => $notification->chat_id,
-                    'message_id' => $notification->telegram_message_id,
-                    'text' => $text,
-                    'parse_mode' => 'HTML',
-                    'reply_markup' => json_encode(
-                        $replyMarkup,
-                        JSON_UNESCAPED_UNICODE
-                        | JSON_UNESCAPED_SLASHES
-                    ),
-                ]);
+                if ($isMtproto) {
+                    // UserTelegramService работает через Bot API:
+                    // текст и кнопки такие же, как у остальных чатов.
+                    $userTelegram->editMessage(
+                        $notification->chat_id,
+                        (int) $notification->telegram_message_id,
+                        $text,
+                        $replyMarkup
+                    );
+
+                    // Небольшая пауза между правками, чтобы не упереться в лимиты.
+                    usleep(100_000);
+                } else {
+                    $telegram->editMessageText([
+                        'chat_id' => $notification->chat_id,
+                        'message_id' => $notification->telegram_message_id,
+                        'text' => $text,
+                        'parse_mode' => 'HTML',
+                        'reply_markup' => json_encode(
+                            $replyMarkup,
+                            JSON_UNESCAPED_UNICODE
+                            | JSON_UNESCAPED_SLASHES
+                        ),
+                    ]);
+                }
 
                 $updated++;
 
             } catch (Throwable $e) {
                 $error = mb_strtolower($e->getMessage());
 
-                if (str_contains($error, 'message is not modified')) {
+                // Bot API: "message is not modified", MTProto: MESSAGE_NOT_MODIFIED.
+                if (
+                    str_contains($error, 'message is not modified') ||
+                    str_contains($error, 'message_not_modified')
+                ) {
                     $updated++;
                     continue;
                 }
@@ -248,10 +297,21 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
                 Log::warning('Не удалось обновить Telegram-сообщение', [
                     'lobby_id' => $lobby->id,
                     'notification_id' => $notification->id,
+                    'chat_type' => $notification->chat_type,
                     'chat_id' => $notification->chat_id,
                     'message_id' => $notification->telegram_message_id,
                     'error' => $e->getMessage(),
                 ]);
+
+                // Лимит Telegram: прекращаем цикл и повторим джобу позже.
+                if (
+                    str_contains($error, 'flood') ||
+                    str_contains($error, 'too many requests') ||
+                    str_contains($error, 'retry after')
+                ) {
+                    $floodWait = true;
+                    break;
+                }
             }
         }
 
@@ -261,11 +321,16 @@ class UpdateLobbyTelegramNotificationsJob implements ShouldQueue
             'status' => $status,
             'players' => $playersCount,
             'roster_count' => count($roster),
-            'roster' => $roster,
             'notifications_found' => $notifications->count(),
             'updated' => $updated,
             'failed' => $failed,
             'skipped' => $skipped,
+            'flood_wait' => $floodWait,
         ]);
+
+        // Повтор уже обновлённых сообщений безопасен (message not modified).
+        if ($floodWait) {
+            $this->release(30);
+        }
     }
 }

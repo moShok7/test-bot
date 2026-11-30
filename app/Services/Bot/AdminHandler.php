@@ -345,11 +345,6 @@ if ($profile->telegramUser) {
             return true;
 
         }
-
-
-
-
-
         return false;
 
     }
