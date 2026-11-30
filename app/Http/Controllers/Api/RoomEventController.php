@@ -325,7 +325,7 @@ class RoomEventController extends Controller
         ) {
             UpdateLobbyTelegramNotificationsJob::dispatch(
                 (int) $lobby->id
-            )->onQueue('telegram');
+            )->delay(now()->addSeconds(2))->onQueue('telegram');
 
             Log::info('Запущено обновление Telegram после RoomEvent', [
                 'lobby_id' => $lobby->id,

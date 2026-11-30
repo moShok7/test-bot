@@ -533,6 +533,15 @@ class SendLobbyNotificationsJob implements ShouldQueue, ShouldBeUnique
             ]);
         }
 
+        // -------------------------------------------------
+        // 3. Превращаем первое сообщение в полную карточку лобби.
+        // -------------------------------------------------
+
+        // Сюда доходим только если рассылка не была остановлена из-за нового лобби.
+        UpdateLobbyTelegramNotificationsJob::dispatch($lobby->id)
+            ->delay(now()->addSeconds(5))
+            ->onQueue('telegram');
+
         Log::info('Рассылка уведомлений завершена', [
             'lobby_id' => $lobby->id,
             'creator_telegram_id' => $creatorTelegramId,
